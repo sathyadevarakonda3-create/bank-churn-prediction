@@ -1,15 +1,71 @@
 import streamlit as st
 import pandas as pd
-import joblib
+import numpy as np
 import plotly.express as px
-from preprocessing import ChurnFeatureEngineer
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.pipeline import Pipeline
+from xgboost import XGBClassifier
 
 st.set_page_config(page_title="Bank Churn Risk Intelligence", layout="wide")
-model = joblib.load('churn_model.pkl')
-df = pd.read_csv('Churn_Modelling.csv')
+
+# Feature Engineering Transformer
+class ChurnFeatureEngineer(BaseEstimator, TransformerMixin):
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+        df = X.copy()
+        cols_to_drop = [c for c in ['Year', 'RowNumber', 'CustomerId', 'Surname'] if c in df.columns]
+        df = df.drop(columns=cols_to_drop)
+        df['BalanceSalaryRatio'] = df['Balance'] / (df['EstimatedSalary'] + 1e-5)
+        df['ProductDensity'] = df['NumOfProducts'] / (df['Tenure'] + 1)
+        df['EngagementProduct'] = df['IsActiveMember'] * df['NumOfProducts']
+        df['TenureByAge'] = df['Tenure'] / (df['Age'] + 1e-5)
+        df['AgeTenureProduct'] = df['Age'] * df['Tenure']
+        return df
+
+# Load data & train model once (cached for instant speed)
+@st.cache_resource
+def load_data_and_model():
+    df = pd.read_csv('Churn_Modelling.csv')
+    X = df.drop(columns=['Exited'])
+    y = df['Exited']
+
+    num_features = [
+        'CreditScore', 'Age', 'Tenure', 'Balance', 'NumOfProducts',
+        'EstimatedSalary', 'BalanceSalaryRatio', 'ProductDensity',
+        'EngagementProduct', 'TenureByAge', 'AgeTenureProduct'
+    ]
+    cat_features = ['Geography', 'Gender']
+    pass_features = ['HasCrCard', 'IsActiveMember']
+
+    col_transformer = ColumnTransformer(
+        transformers=[
+            ('num', StandardScaler(), num_features),
+            ('cat', OneHotEncoder(drop='first', sparse_output=False), cat_features),
+            ('pass', 'passthrough', pass_features)
+        ]
+    )
+
+    pos_weight = (y == 0).sum() / (y == 1).sum()
+    model = Pipeline(steps=[
+        ('feature_engineering', ChurnFeatureEngineer()),
+        ('preprocessing', col_transformer),
+        ('model', XGBClassifier(
+            n_estimators=200, learning_rate=0.05, max_depth=4,
+            scale_pos_weight=pos_weight, eval_metric='logloss', random_state=42
+        ))
+    ])
+    model.fit(X, y)
+    return df, model
+
+df, model = load_data_and_model()
 
 st.title("🏦 Bank Customer Churn Risk & Retention Simulator")
 
+# Sidebar Inputs
 st.sidebar.header("Customer Profile & What-If Controls")
 geography = st.sidebar.selectbox("Geography", ["France", "Germany", "Spain"])
 gender = st.sidebar.selectbox("Gender", ["Male", "Female"])
@@ -45,12 +101,16 @@ tab1, tab2 = st.tabs(["📊 Portfolio Risk Distribution", "🔍 Feature Importan
 
 with tab1:
     all_probs = model.predict_proba(df.drop(columns=['Exited']))[:, 1]
-    fig_hist = px.histogram(x=all_probs, nbins=40, labels={'x': 'Predicted Churn Probability', 'y': 'Customer Count'}, title="Customer Risk Score Distribution")
+    fig_hist = px.histogram(
+        x=all_probs, nbins=40,
+        labels={'x': 'Predicted Churn Probability', 'y': 'Customer Count'},
+        title="Customer Risk Score Distribution"
+    )
     fig_hist.add_vline(x=prob, line_dash="dash", line_color="red", annotation_text="Current Customer")
     st.plotly_chart(fig_hist, use_container_width=True)
 
 with tab2:
-    prep = model.named_steps['prep'].named_steps['preprocessing']
+    prep = model.named_steps['preprocessing']
     feature_names = [n.split('__')[-1] for n in prep.get_feature_names_out()]
     importances = model.named_steps['model'].feature_importances_
     imp_df = pd.DataFrame({'Feature': feature_names, 'Importance': importances}).sort_values('Importance', ascending=True)
